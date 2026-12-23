@@ -33,6 +33,38 @@ const NAV_TIMEOUT_MS = 20_000;
 // result doesn't hang the request forever.
 const RESULTS_WAIT_MS = 12_000;
 const MAX_HTML_BYTES = 4_000_000;
+// Render Free has 512MB RAM; one Chromium at a time is all it can hold.
+// Extra requests wait in line instead of launching parallel browsers
+// (the cause of repeated OOM restarts, Dec 2026).
+const QUEUE_WAIT_MS = 120_000;
+let renderBusy = false;
+const renderWaiters = [];
+
+function acquireRenderSlot() {
+  if (!renderBusy) {
+    renderBusy = true;
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const waiter = { resolve, timer: null };
+    waiter.timer = setTimeout(() => {
+      const index = renderWaiters.indexOf(waiter);
+      if (index !== -1) renderWaiters.splice(index, 1);
+      resolve(false);
+    }, QUEUE_WAIT_MS);
+    renderWaiters.push(waiter);
+  });
+}
+
+function releaseRenderSlot() {
+  const next = renderWaiters.shift();
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve(true);
+  } else {
+    renderBusy = false;
+  }
+}
 
 if (!SHARED_SECRET) {
   console.warn(
@@ -91,15 +123,44 @@ app.get("/render", async (req, res) => {
     return res.status(400).json({ error: allowed.reason });
   }
 
+  const acquired = await acquireRenderSlot();
+  if (!acquired) {
+    return res.status(503).json({ error: "render queue timeout" });
+  }
+
   let browser;
+  let context;
   try {
     browser = await chromium.launch({
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        // Low-memory flags for the 512MB instance.
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--mute-audio",
+        "--no-first-run",
+      ],
     });
-    const context = await browser.newContext({
+    context = await browser.newContext({
       userAgent:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
       locale: "he-IL",
+      viewport: { width: 800, height: 600 },
+      javaScriptEnabled: true,
+      serviceWorkers: "block",
+    });
+    // We only need the rendered HTML, not the visuals. Blocking heavy
+    // resources cuts memory and bandwidth; stylesheets stay allowed so
+    // layout-dependent rendering is unchanged.
+    await context.route("**/*", (route) => {
+      const type = route.request().resourceType();
+      if (type === "image" || type === "media" || type === "font") {
+        return route.abort();
+      }
+      return route.continue();
     });
     const page = await context.newPage();
     // "networkidle" never fires on sites with persistent background
@@ -168,6 +229,13 @@ app.get("/render", async (req, res) => {
       message: error instanceof Error ? error.message : String(error),
     });
   } finally {
+    if (context) {
+      try {
+        await context.close();
+      } catch {
+        // Already closed - nothing to clean up.
+      }
+    }
     if (browser) {
       try {
         await browser.close();
@@ -175,6 +243,7 @@ app.get("/render", async (req, res) => {
         // Already closed or failed to launch - nothing to clean up.
       }
     }
+    releaseRenderSlot();
   }
 });
 
