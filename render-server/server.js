@@ -18,7 +18,6 @@
 // see the page's own content.
 
 import express from "express";
-import { chromium } from "playwright";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -131,6 +130,11 @@ app.get("/render", async (req, res) => {
   let browser;
   let context;
   try {
+    // The caller may have given up while waiting in the queue. Don't start a
+    // browser for a response nobody will read.
+    if (res.destroyed) return;
+    // Loaded on first use so waking up for /health stays fast and light.
+    const { chromium } = await import("playwright");
     browser = await chromium.launch({
       args: [
         "--no-sandbox",

@@ -97,6 +97,27 @@ async function renderServerConfig(): Promise<{ url: string; secret: string }> {
 // all. This does not fix Render's cold-start behavior itself - it only
 // stops it from blocking unrelated sources.
 const RENDER_SERVER_TIMEOUT_MS = 20_000;
+// The render-server sleeps when idle (Render Free) and is no longer pinged
+// around the clock, so wake it right before it is needed. Shared by all evrit
+// checks for 10 minutes, below the ~15 minute sleep threshold.
+const RENDER_WAKE_TIMEOUT_MS = 60_000;
+const RENDER_WAKE_TTL_MS = 10 * 60 * 1000;
+let renderWake: { at: number; done: Promise<unknown> } | null = null;
+function wakeRenderServer(baseUrl: string) {
+  if (!renderWake || Date.now() - renderWake.at > RENDER_WAKE_TTL_MS) {
+    renderWake = {
+      at: Date.now(),
+      done: fetch(`${baseUrl}/health`, {
+        signal: AbortSignal.timeout(RENDER_WAKE_TIMEOUT_MS),
+      })
+        .then((response) => response.body?.cancel())
+        .catch(() => {
+          // The render request below reports the failure.
+        }),
+    };
+  }
+  return renderWake.done;
+}
 async function fetchRenderedHtml(targetUrl: string): Promise<{
   ok: boolean;
   html: string;
@@ -106,7 +127,9 @@ async function fetchRenderedHtml(targetUrl: string): Promise<{
   if (!config.url || !config.secret) {
     return { ok: false, html: "", status: 0 };
   }
-  const renderRequestUrl = `${config.url.replace(/\/$/, "")}/render?url=${encodeURIComponent(targetUrl)}`;
+  const baseUrl = config.url.replace(/\/$/, "");
+  await wakeRenderServer(baseUrl);
+  const renderRequestUrl = `${baseUrl}/render?url=${encodeURIComponent(targetUrl)}`;
   const response = await fetch(renderRequestUrl, {
     method: "GET",
     headers: { "x-render-secret": config.secret },
